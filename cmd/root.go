@@ -14,11 +14,20 @@ import (
 
 var rootCmd = &cobra.Command{
 	Use:   "git sync-fork",
-	Short: "Sync your current github fork with upstream and update the local repository.",
-	Long:  `Sync your current github fork with upstream and update the local repository.`,
+	Short: "Sync your current github fork with upstream and optionally update the local repository.",
+	Long:  `Sync your current github fork with upstream and optionally update the local repository.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		syncFork()
-		pullLocalBranch()
+
+		shouldPull, err := cmd.Flags().GetBool("pull")
+		forwardOrExit(err, "Error reading 'pull' flag.")
+		if shouldPull {
+			hasLocalChanges := runGit("status", "--porcelain")
+			if hasLocalChanges != "" {
+				forwardOrExit(fmt.Errorf("Please commit your changes or stash them before you pull changes."), "Can not pull changes.")
+			}
+			pullLocalBranch()
+		}
 	},
 }
 
@@ -30,27 +39,18 @@ func Execute() {
 }
 
 func init() {
+	rootCmd.Flags().BoolP("pull", "p", true, "pull changes to 'main' branch after syncing fork")
 }
 
-func runGit(args ...string) (string, error) {
+func runGit(args ...string) string {
 	out, err := exec.Command("git", args...).Output()
-	if err != nil {
-		return "", fmt.Errorf("git %v: %w", args, err)
-	}
-	return strings.TrimSpace(string(out)), nil
+	forwardOrExit(err, fmt.Sprintf("git %v: %s", args, err))
+	return strings.TrimSpace(string(out))
 }
 
 func getMainBranchName() string {
-	origin, err := runGit("remote", "show", "origin")
-	if err != nil {
-		panic(err)
-	}
-
+	origin := runGit("remote", "show", "origin")
 	branch := parseHeadBranch(origin)
-	if branch == "" {
-		panic("Could not determine the main branch name")
-	}
-
 	return branch
 }
 
@@ -60,90 +60,74 @@ func parseHeadBranch(origin string) string {
 			return strings.TrimSpace(strings.Split(line, ":")[1])
 		}
 	}
+	forwardOrExit(fmt.Errorf("Could not determine the 'main' branch name for origin %s", origin), "Could not determine the 'main' branch name")
 	return ""
 }
 
 func getOwnerAndForkRepoName() string {
-	originURL, err := runGit("remote", "get-url", "origin")
-	if err != nil {
-		panic(err)
-	}
+	originURL := runGit("remote", "get-url", "origin")
 	originURL = strings.TrimSpace(originURL)
 	originURL = strings.TrimSuffix(originURL, ".git")
-
-	if after, ok := strings.CutPrefix(originURL, "https://github.com/"); ok {
-		return after
+	if ownerAndForkRepoName, ok := strings.CutPrefix(originURL, "https://github.com/"); ok {
+		return ownerAndForkRepoName
 	}
-	panic(fmt.Sprintf("Unsupported origin URL: %s", originURL))
+	forwardOrExit(fmt.Errorf("Could not extract owner nor fork repo name from URL: %s", originURL), "Could not parse owner nor fork repo name")
+	return ""
 }
 
 func syncFork() {
 	mainBranch := getMainBranchName()
 	forkRepo := getOwnerAndForkRepoName()
+	token := readGithubToken()
+	callMergeUpstreamGithubApi(forkRepo, mainBranch, token)
+}
 
+func readGithubToken() string {
 	token := os.Getenv("GITHUB_TOKEN")
 	if token == "" {
-		panic("GITHUB_TOKEN is required")
+		forwardOrExit(fmt.Errorf("GITHUB_TOKEN is required but current value is ''"), "Missing GITHUB_TOKEN")
 	}
-
-	req := createMergeUpstreamHttpRequest(forkRepo, mainBranch, token)
-	executeHttpRequest(req)
-	fmt.Printf("Synced fork with upstream\n")
+	return token
 }
 
 func pullLocalBranch() {
 	mainBranch := getMainBranchName()
-	currentBranch, err := runGit("branch", "--show-current")
-	if err != nil {
-		panic(err)
-	}
-
+	currentBranch := runGit("branch", "--show-current")
 	if currentBranch != mainBranch {
 		fmt.Printf("Switching to branch %s to update the local repository\n", mainBranch)
-		if _, err := runGit("checkout", mainBranch); err != nil {
-			panic(err)
-		}
+		runGit("checkout", mainBranch)
 	}
-
-	if _, err := runGit("pull", "origin", mainBranch); err != nil {
-		panic(err)
-	}
+	runGit("pull", "origin", mainBranch)
 	fmt.Printf("Updated local repository\n")
 }
 
-func createMergeUpstreamHttpRequest(forkRepo, mainBranch, token string) *http.Request {
-	body, err := json.Marshal(map[string]string{
-		"branch": mainBranch,
-	})
-	if err != nil {
-		panic(err)
-	}
+func callMergeUpstreamGithubApi(forkRepo, mainBranch, token string) {
+	body, err := json.Marshal(map[string]string{"branch": mainBranch})
+	forwardOrExit(err, "Error while marshaling payload for merge-upstream endpoint")
 
-	req, err := http.NewRequest("POST",
-		fmt.Sprintf("https://api.github.com/repos/%s/merge-upstream", forkRepo),
-		bytes.NewReader(body),
-	)
-	if err != nil {
-		panic(err)
-	}
+	endpoint := fmt.Sprintf("https://api.github.com/repos/%s/merge-upstream", forkRepo)
+	req, err := http.NewRequest("POST", endpoint, bytes.NewReader(body))
+	forwardOrExit(err, fmt.Sprintf("Error while building POST %s request with payload: %s", endpoint, body))
 
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Add("X-GitHub-Api-Version", "2026-03-10")
 	req.Header.Set("Content-Type", "application/json")
 
-	return req
-}
-
-func executeHttpRequest(req *http.Request) *http.Response {
 	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		panic(err)
-	}
+	forwardOrExit(err, fmt.Sprintf("Failed to execute POST %s request with payload: %s", endpoint, body))
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 {
-		panic(fmt.Errorf("GitHub API returned %s", resp.Status))
+		forwardOrExit(fmt.Errorf("GitHub API returned %s", resp.Status), "Merge upstream request executed but unsuccessful")
 	}
-	return resp
+	fmt.Printf("Synced fork with upstream\n")
+}
+
+func forwardOrExit(err error, message string) {
+	if err != nil {
+		fmt.Printf("Fork sync aborted: %s\n", message)
+		fmt.Printf("Error details: %s\n", err)
+		os.Exit(1)
+	}
 }
