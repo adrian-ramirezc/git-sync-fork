@@ -39,7 +39,7 @@ func Execute() {
 }
 
 func init() {
-	rootCmd.Flags().BoolP("pull", "p", true, "pull changes to 'main' branch after syncing fork")
+	rootCmd.Flags().BoolP("pull", "p", false, "pull changes to 'main' branch after syncing fork")
 }
 
 func runGit(args ...string) string {
